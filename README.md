@@ -88,7 +88,7 @@ cd C:\Users\koush\VsCode\projects\neurovision\neurovision-step1-fix2\neurovision
 
 # 1. read-only dataset check: must end with READY
 python scripts/check_dataset.py --config configs/phase1_repro.yaml --report dataset_report.txt
-
+  
 # 2. real-data tests (previously skipped)
 $env:THINGS_EEG2_ROOT = "C:/things_eeg2/sub-01"
 python -m pytest -q tests/test_pairing.py tests/test_eeg_preprocessing.py tests/test_real_layouts.py -rs

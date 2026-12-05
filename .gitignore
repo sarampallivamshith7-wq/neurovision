@@ -1,5 +1,6 @@
 # Python virtual environments
 .venv/
+.venv-deploytest/
 venv/
 env/
 
@@ -10,15 +11,20 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# Local EEG data and test images
-/data/
+# Data: ignore everything in data/ except what the app needs
+/data/*
 !/data/.gitkeep
+!/data/test_images/
+!/data/test_trial_image_mapping.csv
 
-# Model checkpoints and generated features
+# Model checkpoints and generated features (but keep the app's artifacts)
 *.pt
 *.pth
 *.ckpt
 *.npz
+!/artifacts/best.pt
+!/artifacts/gallery_features.npz
+!/artifacts/mvnn_whitening.npz
 
 # Logs and temporary files
 *.log

@@ -1,29 +1,10 @@
-# Core
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch>=2.2
+torch-geometric>=2.5
 numpy
 pandas
 pillow
 pyyaml
-tqdm
-torch>=2.2
-torchvision>=0.17
-
-# EEG preprocessing (scripts/build_epochs.py, src/data/preprocessing.py)
-mne>=1.6
-
-# Vision features (scripts/cache_features.py)
-open_clip_torch>=2.24
-
-# Spatial GNN encoder (encoder_type: gnn_conformer; also imported by src.models)
-torch-geometric>=2.5
-
-# Retrieval index (optional - falls back to NumPy if missing)
-faiss-cpu
-
-# App
-streamlit>=1.50
 plotly>=5.20
-
-# Tests
-pytest
-scikit-learn     # test-only: checks the MVNN Ledoit-Wolf estimator against sklearn
-edfio            # writes the synthetic BDF files in tests/test_real_data_path_integration.py
+streamlit>=1.50
+huggingface_hub
