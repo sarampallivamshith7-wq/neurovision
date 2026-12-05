@@ -74,6 +74,29 @@ st.markdown(
 )
 
 
+# ----------------------------------------------------------------- benchmark EEG download (deployment)
+# data/test_eeg.npy (~877 MB) is too large for GitHub, so it is hosted in a public Hugging Face
+# dataset and fetched once on first start when it is not already on disk.
+from huggingface_hub import hf_hub_download
+
+HF_EEG_REPO = "vamshith1/neurovision-test-eeg"
+
+
+@st.cache_resource(show_spinner="Downloading benchmark EEG data (~877 MB, first start only)...")
+def _download_eeg() -> bool:
+    if not EEG_PATH.exists():
+        DATA.mkdir(exist_ok=True)
+        hf_hub_download(repo_id=HF_EEG_REPO, filename="test_eeg.npy",
+                        repo_type="dataset", local_dir=str(DATA))
+    return True
+
+
+try:
+    _download_eeg()
+except Exception as e:  # keep the app usable (Try-it tab, stored metrics) if the download fails
+    st.warning(f"Could not download the benchmark EEG data: {e}")
+
+
 # ----------------------------------------------------------------- cached loaders (shared pipeline)
 @st.cache_resource(show_spinner="Loading NeuroVision model...")
 def get_model():
