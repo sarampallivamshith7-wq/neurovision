@@ -204,6 +204,18 @@ def render_inference_tab():
         return
 
     st.subheader("1 · Upload EEG Signal")
+    with st.expander("Have a .bdf recording instead of a .npy file?"):
+        st.markdown(
+            "The app only accepts processed epochs, so convert the recording on your own computer first "
+            "(this keeps the app fast). It works for THINGS-EEG2 recordings (63 electrodes, 1000 Hz), and the "
+            "model was trained on subject 01, so other people's EEG will not give meaningful results. "
+            "From the project folder, with `mne` installed (`pip install -r requirements-full.txt`):")
+        st.code("python scripts/bdf_to_npy.py --bdf <folder>/sub-01_ses-01_task-test_eeg.bdf --list\n"
+                "python scripts/bdf_to_npy.py --bdf <folder>/sub-01_ses-01_task-test_eeg.bdf --image-number 12 --out sample.npy",
+                language="bash")
+        st.caption("`--list` shows the image numbers. Upload `sample.npy` below and choose the matching "
+                   "whitening session (for example ses-01). Use `--trial N` for a single repeat, or "
+                   "`--average K` to average the first K repeats (the default is all repeats).")
     up = st.file_uploader("Upload EEG Signal", type=["npy"],
                           help=f"Processed epoch, .npy, shape ({N_CHANNELS}, {N_SAMPLES}): 63 channels, 225 samples, "
                                "250 Hz, -0.1 to 0.8 s, baseline-corrected and channel z-scored per trial "
