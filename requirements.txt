@@ -8,3 +8,4 @@ pyyaml
 plotly>=5.20
 streamlit>=1.50
 huggingface_hub
+mne>=1.6

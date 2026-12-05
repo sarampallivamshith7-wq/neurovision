@@ -1,4 +1,8 @@
 # NeuroVision app theme (read automatically by `streamlit run app.py` from the project folder).
+[server]
+# MB. The Try-it tab accepts a raw THINGS-EEG2 .bdf recording (about 250 MB); keep in sync with MAX_BDF_MB in app.py.
+maxUploadSize = 400
+
 [theme]
 base = "light"
 backgroundColor = "#FFFFFF"

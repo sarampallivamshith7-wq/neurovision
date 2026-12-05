@@ -17,8 +17,12 @@ artifacts/gallery_features.npz, artifacts/test_metrics_signal_averaged.json
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import shutil
 import sys
+import tempfile
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -30,6 +34,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from PIL import Image
 
+from src.inference import bdf_epochs as bdf
 from src.inference import pipeline as nv
 from src.inference.insights import averaged_whitened_epochs, curve_frame, rank_summary, rank_table
 from src.inference.eeg_input import (EEGValidationError, N_CHANNELS, N_SAMPLES, SFREQ, T_START_MS,
@@ -82,19 +87,25 @@ from huggingface_hub import hf_hub_download
 HF_EEG_REPO = "vamshith1/neurovision-test-eeg"
 
 
-@st.cache_resource(show_spinner="Downloading benchmark EEG data (~877 MB, first start only)...")
-def _download_eeg() -> bool:
-    if not EEG_PATH.exists():
+@st.cache_resource(ttl=900, show_spinner="Downloading benchmark EEG data (~877 MB, first start only)...")
+def _download_eeg():
+    """None when the file is on disk, else the error text. Cached for 15 min, so a failed download
+    (Hugging Face down, wrong repo name) does not stall every click with retries."""
+    if EEG_PATH.exists():
+        return None
+    try:
         DATA.mkdir(exist_ok=True)
         hf_hub_download(repo_id=HF_EEG_REPO, filename="test_eeg.npy",
                         repo_type="dataset", local_dir=str(DATA))
-    return True
+        return None
+    except Exception as e:
+        return f"{type(e).__name__}: {e}"
 
 
-try:
-    _download_eeg()
-except Exception as e:  # keep the app usable (Try-it tab, stored metrics) if the download fails
-    st.warning(f"Could not download the benchmark EEG data: {e}")
+_eeg_error = _download_eeg()
+if _eeg_error and not EEG_PATH.exists():   # keep the app usable (Try-it tab, stored metrics) if it failed
+    st.warning(f"Could not download the benchmark EEG data ({_eeg_error}). The Benchmark explorer and Insights "
+               "tabs need it; the rest of the app still works.")
 
 
 # ----------------------------------------------------------------- cached loaders (shared pipeline)
@@ -185,6 +196,115 @@ def eeg_figure(x: np.ndarray, view: str, channel: int | None) -> go.Figure:
     return fig
 
 
+# ================================================================= raw .bdf input (Try-it tab)
+NPY_MODE = "Processed epoch (.npy)"
+BDF_MODE = "Raw recording (.bdf + events.tsv)"
+MAX_BDF_MB = 400          # keep in sync with server.maxUploadSize in .streamlit/config.toml
+
+
+@st.cache_resource
+def _bdf_lock() -> threading.Lock:
+    """One conversion at a time: a recording needs a few hundred MB, and the free host has little RAM."""
+    return threading.Lock()
+
+
+@st.cache_data(show_spinner=False)
+def _parse_events(data: bytes):
+    events = bdf.read_image_events(io.BytesIO(data))
+    return events, bdf.image_table(events)
+
+
+def _upload_id(f) -> str:
+    return f"{f.name}:{f.size}:{getattr(f, 'file_id', '')}"
+
+
+def render_bdf_source():
+    """Upload a THINGS-EEG2 .bdf + its events.tsv, pick an image, convert it to one (63, 225) epoch.
+
+    Returns a dict (name, key, eeg, session_hint, note) once converted, else None.
+    """
+    st.caption("Upload a THINGS-EEG2 recording and its events file. The app cuts out the trials of one image and "
+               "applies the training-data preprocessing (50 Hz notch, 0.5-40 Hz band-pass, 250 Hz, baseline, z-score). "
+               "Use a task-test recording: the model was trained on subject 01 and has never seen those images.")
+    u1, u2 = st.columns(2)
+    f_bdf = u1.file_uploader("Recording (.bdf)", type=["bdf"],
+                             help="For example sub-01_ses-01_task-test_eeg.bdf (about 250 MB, 63 electrodes, 1000 Hz).")
+    f_ev = u2.file_uploader("Events (.tsv)", type=["tsv"],
+                            help="The matching sub-01_ses-01_task-test_events.tsv: it says when each image was shown.")
+    if f_bdf is None or f_ev is None:
+        st.caption("Upload both files. Large uploads take a while; the recording is only read once, when you convert.")
+        return None
+    if f_bdf.size > MAX_BDF_MB * 1_000_000:
+        st.error(f"This recording is {f_bdf.size / 1e6:.0f} MB; the limit here is {MAX_BDF_MB} MB. "
+                 "Convert it on your own computer with scripts/bdf_to_npy.py and upload the .npy instead.")
+        return None
+    if "task-train" in f_bdf.name:
+        st.warning("This looks like a training recording: the model saw these images while training, so a correct "
+                   "prediction proves little. Use the task-test recording for an honest test.")
+    try:
+        events, table = _parse_events(f_ev.getvalue())
+    except bdf.BDFConversionError as e:
+        st.error(str(e))
+        return None
+
+    labels = {int(r.image): f"{int(r.image)} · {r.concept} ({int(r.repeats)} repeats)" for r in table.itertuples()}
+    image = st.selectbox("Image", list(labels), format_func=labels.get)
+    concept = table.loc[table["image"] == image, "concept"].iloc[0]
+    n_rep = int(table.loc[table["image"] == image, "repeats"].iloc[0])
+    use = st.radio("Use", ["Average of repeats", "Single repeat"], horizontal=True,
+                   help="Averaging repeats of the same image cancels noise, so it decodes much better than one trial.")
+    if use == "Average of repeats":
+        k = st.slider("Repeats to average", 1, n_rep, n_rep) if n_rep > 1 else 1
+        trial, what = None, f"average of {k} repeat{'s' if k != 1 else ''}"
+    else:
+        trial = st.selectbox("Repeat number", list(range(1, n_rep + 1)))
+        k, what = None, f"single repeat #{trial}"
+
+    key = f"{_upload_id(f_bdf)}|{_upload_id(f_ev)}|{image}|{k}|{trial}"
+    if st.button("Convert recording", type="primary"):
+        lock = _bdf_lock()
+        if not lock.acquire(blocking=False):
+            st.warning("Another recording is being converted right now. Please try again in a minute.")
+            return None
+        try:
+            onsets = events.loc[events["tot_img_number"] == image, "onset"].tolist()
+            onsets = onsets[:k] if trial is None else onsets[trial - 1:trial]
+            bar = st.progress(0.0, text="Reading the recording...")
+            with tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "recording.bdf"                     # MNE needs a real file on disk
+                f_bdf.seek(0)
+                with open(path, "wb") as out:
+                    shutil.copyfileobj(f_bdf, out, 1 << 20)
+                epochs, skipped = bdf.extract_image_epochs(
+                    path, onsets, progress=lambda i, n: bar.progress(i / n, text=f"Preprocessing trial {i} of {n}..."))
+            bar.empty()
+            eeg = validate_eeg(epochs.mean(axis=0))
+            note = (f"Cut from {f_bdf.name}: image {image} ({concept}), {what}"
+                    + (f"; {skipped} trial(s) skipped (outside the recording)" if skipped else "")
+                    + ". Resampled from 1000 Hz to 250 Hz.")
+            st.session_state["bdf_result"] = dict(
+                key=key, name=f"image {image}: {concept}", eeg=eeg, note=note,
+                session_hint=bdf.session_from_name(f_bdf.name))
+        except (bdf.BDFConversionError, EEGValidationError) as e:
+            st.session_state.pop("bdf_result", None)
+            st.error(str(e))
+            return None
+        except Exception as e:
+            st.session_state.pop("bdf_result", None)
+            st.error(f"Conversion failed: {type(e).__name__}: {e}")
+            return None
+        finally:
+            lock.release()
+
+    res = st.session_state.get("bdf_result")
+    if not res or res["key"] != key:
+        st.caption("Pick an image and click **Convert recording**. You can remove the .bdf afterwards to free memory.")
+        return None
+    st.success(f"Converted image {image} ({concept}): {what}.")
+    return dict(name=res["name"], key=res["eeg"].data.tobytes(), eeg=res["eeg"],
+                session_hint=res["session_hint"], note=res["note"])
+
+
 # ================================================================= TAB 1: upload inference
 def render_inference_tab():
     st.markdown("Upload a processed EEG epoch and NeuroVision retrieves the visual concepts from its "
@@ -204,51 +324,50 @@ def render_inference_tab():
         return
 
     st.subheader("1 · Upload EEG Signal")
-    with st.expander("Have a .bdf recording instead of a .npy file?"):
-        st.markdown(
-            "The app only accepts processed epochs, so convert the recording on your own computer first "
-            "(this keeps the app fast). It works for THINGS-EEG2 recordings (63 electrodes, 1000 Hz), and the "
-            "model was trained on subject 01, so other people's EEG will not give meaningful results. "
-            "From the project folder, with `mne` installed (`pip install -r requirements-full.txt`):")
-        st.code("python scripts/bdf_to_npy.py --bdf <folder>/sub-01_ses-01_task-test_eeg.bdf --list\n"
-                "python scripts/bdf_to_npy.py --bdf <folder>/sub-01_ses-01_task-test_eeg.bdf --image-number 12 --out sample.npy",
-                language="bash")
-        st.caption("`--list` shows the image numbers. Upload `sample.npy` below and choose the matching "
-                   "whitening session (for example ses-01). Use `--trial N` for a single repeat, or "
-                   "`--average K` to average the first K repeats (the default is all repeats).")
-    up = st.file_uploader("Upload EEG Signal", type=["npy"],
-                          help=f"Processed epoch, .npy, shape ({N_CHANNELS}, {N_SAMPLES}): 63 channels, 225 samples, "
-                               "250 Hz, -0.1 to 0.8 s, baseline-corrected and channel z-scored per trial "
-                               "(same format as the THINGS-EEG2 test epochs).")
+    source = st.radio("Input type", [NPY_MODE, BDF_MODE], horizontal=True, label_visibility="collapsed")
+    loaded = None
+    if source == NPY_MODE:
+        up = st.file_uploader("Upload EEG Signal", type=["npy"],
+                              help=f"Processed epoch, .npy, shape ({N_CHANNELS}, {N_SAMPLES}): 63 channels, 225 samples, "
+                                   "250 Hz, -0.1 to 0.8 s, baseline-corrected and channel z-scored per trial "
+                                   "(same format as the THINGS-EEG2 test epochs).")
+        if up is not None:
+            raw_bytes = up.getvalue()
+            try:
+                loaded = dict(name=up.name, key=raw_bytes, eeg=validate_eeg(load_npy_bytes(raw_bytes, up.name)),
+                              session_hint=None, note=None)
+            except EEGValidationError as e:
+                st.error(str(e))
+    else:
+        loaded = render_bdf_source()
+
     c1, c2 = st.columns(2)
     sessions = list(sess_idx)
-    session = c1.selectbox("Whitening session", sessions, index=0,
-                           help="The MVNN whitening matrix is fitted per recording session. An uploaded epoch has no "
-                                "session label, so choose the matrix to apply (ses-01 by default).")
+    hint = loaded["session_hint"] if loaded else None
+    session = c1.selectbox("Whitening session", sessions, index=sessions.index(hint) if hint in sessions else 0,
+                           help="The MVNN whitening matrix is fitted per recording session. A .npy epoch has no "
+                                "session label, so choose the matrix to apply (ses-01 by default); for a .bdf the "
+                                "session in the file name is preselected.")
     top_k = c2.slider("Top-K candidates", 1, 10, 5)
 
-    if up is None:
-        st.caption("Supported format: .npy · expected single-trial shape (63, 225).")
+    if loaded is None:
+        if source == NPY_MODE:
+            st.caption("Supported format: .npy · expected single-trial shape (63, 225).")
         return
 
-    raw = up.getvalue()
-    try:
-        eeg = validate_eeg(load_npy_bytes(raw, up.name))
-    except EEGValidationError as e:
-        st.error(str(e))
-        return
+    name, raw, eeg = loaded["name"], loaded["key"], loaded["eeg"]
     x = eeg.data
 
     # ---- EEG information
     st.subheader("2 · EEG information")
     m = st.columns(6)
-    m[0].metric("Filename", up.name if len(up.name) < 22 else up.name[:19] + "...")
+    m[0].metric("Input", name if len(name) < 22 else name[:19] + "...")
     m[1].metric("Channels", x.shape[0])
     m[2].metric("Samples", x.shape[1])
     m[3].metric("Sampling rate", f"{SFREQ:.0f} Hz")
     m[4].metric("Duration", f"{eeg.duration_s:.2f} s")
     m[5].metric("Shape", str(tuple(x.shape)))
-    notes = ["Sampling rate is fixed by the processed-epoch format (a .npy carries no metadata)."]
+    notes = [loaded["note"] or "Sampling rate is fixed by the processed-epoch format (a .npy carries no metadata)."]
     if eeg.transposed:
         notes.append(f"Input shape {eeg.original_shape} was transposed to (channels, samples).")
     if eeg.n_trials_averaged > 1:
